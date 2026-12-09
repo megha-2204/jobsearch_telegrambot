@@ -1,0 +1,69 @@
+name: Job alerts
+
+# GitHub cron is UTC only. IST = UTC+5:30, so:
+#   08:00 IST = 02:30 UTC     16:00 IST = 10:30 UTC
+# GitHub may start a scheduled run several minutes late when it is busy.
+on:
+  schedule:
+    - cron: "30 2 * * *"
+    - cron: "30 10 * * *"
+  workflow_dispatch:          # lets you press "Run workflow" to test it
+
+permissions:
+  contents: write             # lets the run commit the CSV files to the "data" branch
+
+concurrency:
+  group: job-alerts
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50          # search stops at SEARCH_TIME_BUDGET_MINS; the rest is saving + sending
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements.txt -r requirements-backup.txt
+      - name: Search and send new jobs to Telegram
+        run: python fetch_jobs.py --notify
+        env:
+          TIMEZONE: Asia/Kolkata
+          TELEGRAM_UPDATE_MODE: poll          # taps are saved at the start of each run
+          SEARCH_WORKERS: "4"                  # run 4 searches at a time (one at a time took ~90 min)
+          SEARCH_TIME_BUDGET_MINS: "25"        # stop searching after 25 min, then save and send to Telegram
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          APIFY_TOKEN: ${{ secrets.APIFY_TOKEN }}
+          ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
+          ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
+          RAPIDAPI_KEY: ${{ secrets.RAPIDAPI_KEY }}
+          CLICK_TRACK_URL: ${{ secrets.CLICK_TRACK_URL }}        # optional: Vercel click tracker
+          CLICK_TRACK_SECRET: ${{ secrets.CLICK_TRACK_SECRET }}
+      # Runs even when the search had warnings, so the CSV always shows the latest statuses.
+      - name: Update the CSV files on the "data" branch
+        if: ${{ !cancelled() }}
+        env:
+          TIMEZONE: Asia/Kolkata
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          if git fetch --depth 1 origin data:refs/remotes/origin/data; then
+            git worktree add -B data ../data origin/data
+          else
+            git worktree add --orphan -b data ../data
+          fi
+          python fetch_jobs.py --export-csv ../data
+          cd ../data
+          for f in jobs_raw.csv applied_jobs.csv archived_jobs.csv; do [ -f "$f" ] && git add -f "$f"; done
+          if git diff --cached --quiet; then
+            echo "CSV files unchanged."
+          else
+            git commit -q -m "Update job CSVs ($(TZ=Asia/Kolkata date '+%Y-%m-%d %H:%M IST'))"
+            git push -q origin data
+          fi
