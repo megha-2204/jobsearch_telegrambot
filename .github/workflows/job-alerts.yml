@@ -19,7 +19,7 @@ concurrency:
 jobs:
   notify:
     runs-on: ubuntu-latest
-    timeout-minutes: 50          # search stops at SEARCH_TIME_BUDGET_MINS; the rest is saving + sending
+    timeout-minutes: 35          # search stops at SEARCH_TIME_BUDGET_MINS; the rest is saving + sending
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,7 +34,7 @@ jobs:
           TIMEZONE: Asia/Kolkata
           TELEGRAM_UPDATE_MODE: poll          # taps are saved at the start of each run
           SEARCH_WORKERS: "4"                  # run 4 searches at a time (one at a time took ~90 min)
-          SEARCH_TIME_BUDGET_MINS: "25"        # stop searching after 25 min, then save and send to Telegram
+          SEARCH_TIME_BUDGET_MINS: "15"        # stop searching after 15 min, then save and send to Telegram
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

@@ -954,5 +954,53 @@ class ParallelAndBudget(unittest.TestCase):
         self.assertFalse(fj.is_fatal(e))
 
 
+class JSearchFormats(unittest.TestCase):
+    JOB = {"job_title": "Data Engineer", "employer_name": "C", "job_city": "Chennai",
+           "job_apply_link": "https://e.com/apply/1"}
+
+    def fetch(self, body):
+        resp = mock.Mock(status_code=200); resp.json.return_value = body
+        ctx = mock.Mock(jsearch_calls=0, st={"rapidapi_key": "k"}, flt=mock.Mock(days=0))
+        with mock.patch("requests.get", return_value=resp) as get:
+            out = fj.fetch_jsearch(ctx, "Data Engineer", "Chennai", 10)
+        self.assertNotIn("page", get.call_args.kwargs["params"])
+        return out
+
+    def test_v5_object_and_old_list_both_work(self):
+        self.assertEqual(self.fetch({"status": "OK", "data": {"jobs": [self.JOB], "cursor": "x"}}), [self.JOB])
+        self.assertEqual(self.fetch({"status": "OK", "data": [self.JOB]}), [self.JOB])
+        self.assertIsNotNone(fj.parse_jsearch(self.JOB, "Chennai", "Data Engineer"))
+
+    def test_unknown_shape_is_an_error(self):
+        with self.assertRaises(ValueError):
+            self.fetch({"status": "OK", "data": "nope"})
+
+
+class ShippedDefaults(unittest.TestCase):
+    def test_week_2_to_4_years_and_four_titles(self):
+        keep = {k: os.environ.pop(k) for k in ("DEFAULT_DAYS", "DEFAULT_EXPERIENCE", "JOB_TITLES") if k in os.environ}
+        try:
+            with mock.patch.object(fj, "ENV_FILE", Path("/nonexistent/.env")):
+                st = fj.load_settings()
+            self.assertEqual((st["days"], st["experience"]), (7, "2-4"))
+            self.assertEqual(st["titles"], ["Data Engineer", "Python Data Engineer", "ETL Developer",
+                                            "Snowflake Data Engineer"])
+            with mock.patch.dict(os.environ, {"DEFAULT_DAYS": "", "DEFAULT_EXPERIENCE": ""}), \
+                 mock.patch.object(fj, "ENV_FILE", Path("/nonexistent/.env")):
+                st = fj.load_settings()                 # blank lines copied from .env.example keep the defaults
+            self.assertEqual((st["days"], st["experience"]), (7, "2-4"))
+        finally:
+            os.environ.update(keep)
+
+    def test_filter_keeps_overlapping_experience_and_recent_dates(self):
+        flt = fj.Filters(days=7, experience="2-4")
+        today = date.today()
+        ok = {"date_posted": (today - timedelta(days=3)).isoformat(), "exp_min_years": "3", "exp_max_years": "6"}
+        self.assertTrue(flt.passes(ok))
+        self.assertFalse(flt.passes(dict(ok, exp_min_years="5", exp_max_years="8")))
+        self.assertFalse(flt.passes(dict(ok, date_posted=(today - timedelta(days=9)).isoformat())))
+        self.assertTrue(flt.passes({"date_posted": "", "exp_min_years": ""}))    # unknown values are kept
+
+
 if __name__ == "__main__":
     unittest.main()

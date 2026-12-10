@@ -46,12 +46,10 @@ DEFAULT_TITLES = [
     "Python Data Engineer",
     "ETL Developer",
     "Snowflake Data Engineer",
-    "Big Data Engineer",
-    "Cloud Data Engineer",
-    "Data Pipeline Engineer",
-    "Junior Data Engineer",
 ]
 MAX_TITLES = 8
+DEFAULT_DAYS_BACK = 7          # only jobs posted in the last 7 days (override with DEFAULT_DAYS; 0 = any date)
+DEFAULT_EXPERIENCE = "2-4"     # only send jobs asking for 2-4 years (override with DEFAULT_EXPERIENCE; "all" = any)
 HARD_MAX_PER_SEARCH = 25      # never request more than this per search combination
 TEST_MAX_PER_SEARCH = 5       # --test requests only this many per portal
 MAX_ATTEMPTS = 3              # 1 try + 2 retries for temporary failures
@@ -1202,7 +1200,7 @@ def fetch_jobspy(ctx, title: str, loc_key: str, limit: int) -> list:
 
 def fetch_jsearch(ctx, title: str, loc_key: str, limit: int) -> list:
     import requests
-    params = {"query": f"{title} in {JSEARCH_WHERE[loc_key]}", "page": "1", "num_pages": "1", "country": "in"}
+    params = {"query": f"{title} in {JSEARCH_WHERE[loc_key]}", "num_pages": "1", "country": "in"}
     if ctx.flt.days:
         params["date_posted"] = JSEARCH_DATE.get(_bucket(ctx.flt.days, sorted(JSEARCH_DATE)) or 30, "month")
     if LOCATIONS[loc_key]["remote"]:
@@ -1219,7 +1217,9 @@ def fetch_jsearch(ctx, title: str, loc_key: str, limit: int) -> list:
     if resp.status_code != 200:
         raise ValueError(f"JSearch HTTP {resp.status_code}")
     data = resp.json().get("data")
-    if not isinstance(data, list):
+    if isinstance(data, dict):           # JSearch v5: {"data": {"jobs": [...], "cursor": ...}}
+        data = data.get("jobs")
+    if not isinstance(data, list):       # older versions: {"data": [...]}
         raise ValueError("unexpected JSearch response shape")
     return data[:limit]
 
@@ -1550,7 +1550,7 @@ def load_settings() -> dict:
     try:
         per = int(g("MAX_JOBS_PER_SEARCH", str(HARD_MAX_PER_SEARCH)) or HARD_MAX_PER_SEARCH)
         target = int(g("PRIMARY_TARGET", "100") or 100)
-        days = int(g("DEFAULT_DAYS", "0") or 0)
+        days = int(g("DEFAULT_DAYS") or DEFAULT_DAYS_BACK)
         sal = float(g("MIN_SALARY_LPA", "0") or 0)
         timeout = int(g("RUN_TIMEOUT_SECS", "300") or 300)
         charge = float(g("MAX_CHARGE_PER_RUN_USD", "0.5") or 0.5)
@@ -1558,7 +1558,7 @@ def load_settings() -> dict:
         budget = float(g("SEARCH_TIME_BUDGET_MINS", "0") or 0)
     except ValueError as exc:
         raise SystemExit(f"ERROR: bad numeric value in .env ({exc})")
-    exp = g("DEFAULT_EXPERIENCE", "all").lower() or "all"
+    exp = g("DEFAULT_EXPERIENCE").lower() or DEFAULT_EXPERIENCE
     if exp not in EXPERIENCE_CHOICES:
         raise SystemExit(f"ERROR: DEFAULT_EXPERIENCE must be one of {EXPERIENCE_CHOICES}")
     return {

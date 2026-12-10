@@ -28,9 +28,13 @@ class T(unittest.TestCase):
         for p in self.ps: p.start()
         for k in list(os.environ):
             if k.startswith(("ADZUNA", "APIFY", "ENABLED_SOURCES")): del os.environ[k]
+        # The shipped defaults filter by date and experience; these tests check other behaviour.
+        self._env = mock.patch.dict(os.environ, {"DEFAULT_DAYS": "0", "DEFAULT_EXPERIENCE": "all"})
+        self._env.start()
 
     def tearDown(self):
         for p in self.ps: p.stop()
+        self._env.stop()
         self.tmp.cleanup()
 
     def main(self, *argv, env=None):
