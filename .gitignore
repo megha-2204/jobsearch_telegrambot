@@ -1,0 +1,22 @@
+# Secrets and local environment
+.env
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Personal data and logs
+jobs_raw.csv
+search_history.csv
+applied_jobs.csv
+archived_jobs.csv
+*.bak
+scraper_errors.log
+*.tmp
+.DS_Store
+*.db
+jobs_raw.csv.bak
+.env.*
+!.env.example
+.neon
+node_modules/

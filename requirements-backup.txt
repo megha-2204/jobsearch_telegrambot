@@ -1,0 +1,5 @@
+# Optional backup source (used only when Naukri and LinkedIn via Apify both fail).
+# Not version-pinned because it could not be install-tested here. After a successful install, run
+#   pip freeze | grep -i jobspy
+# and pin the version it shows.
+python-jobspy
