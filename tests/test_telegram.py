@@ -1002,5 +1002,18 @@ class ShippedDefaults(unittest.TestCase):
         self.assertTrue(flt.passes({"date_posted": "", "exp_min_years": ""}))    # unknown values are kept
 
 
+class TimeBudgetExitCode(S):
+    def test_stopping_at_the_time_budget_is_not_a_failure(self):
+        self.items["linkedin"] = [li(1)]
+        real = fj.out_of_time
+        def stop_now(ctx):
+            ctx.deadline = datetime.now() - timedelta(seconds=1)
+            return real(ctx)
+        with mock.patch.object(fj, "out_of_time", stop_now):
+            code, out = self.notify()
+        self.assertIn("time budget", out)
+        self.assertEqual(code, 0, out)
+
+
 if __name__ == "__main__":
     unittest.main()

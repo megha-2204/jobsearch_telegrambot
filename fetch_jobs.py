@@ -1838,7 +1838,8 @@ def do_search(args, st, flt, rel) -> int:
     # Display
     shown = select_rows(result_rows, args, flt, new_ids)
     info = print_run_summary(ctx, shown, new_ids)
-    incomplete = bool(info["bad"]) or ctx.interrupted
+    # Stopping at the time budget (SEARCH_TIME_BUDGET_MINS) is planned, so on its own it is not a failure.
+    incomplete = bool(info["bad"]) or (ctx.interrupted and not ctx.time_limited)
     print("=" * W)
     print("RESULTS")
     print("=" * W)
