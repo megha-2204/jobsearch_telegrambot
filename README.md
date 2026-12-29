@@ -4,7 +4,7 @@ Fetches Data Engineering jobs from Naukri, LinkedIn (Apify Actors) and optionall
 removes duplicates, keeps everything in `jobs_raw.csv`, and prints an organised summary.
 You review the jobs and apply manually. Nothing is applied, filled in or sent automatically.
 
-Location priority: **Chennai -> Remote India -> Bangalore (only if the first two give fewer than 100 unique jobs).**
+Every run searches **Chennai and Bangalore**. Remote India is searched only with `--location Remote`.
 
 ## Setup (Mac Terminal)
 
@@ -56,7 +56,6 @@ Next time: `cd ~/Documents/jobsearch && source venv/bin/activate`, then run comm
 | `--min-salary 12` | Minimum salary in lakhs per year |
 | `--exclude-missing` | With a filter active, also drop jobs where that info is unknown |
 | `--sources naukri,linkedin` | Use only some portals |
-| `--target 60` | Override the primary-location target for one run |
 | `--dry-run` | Show the plan and worst-case cost only |
 | `--archive` | Move Applied jobs to `applied_jobs.csv`; move irrelevant Not Reviewed jobs to `archived_jobs.csv` |
 | `--archive --older-than 14` | Also move Not Reviewed jobs posted more than 14 days ago |
@@ -69,7 +68,7 @@ only display saved jobs (no API calls, no cost). To fetch with a filter, add `--
 (e.g. `python fetch_jobs.py --days 7 --search`).
 
 **Combinations:** `--show` cannot be used with `--test`, `--search` or `--dry-run`. `--test` cannot be used with
-`--dry-run`. `--test` is a single search, so it ignores the Bangalore/target logic. With `--show`,
+`--dry-run`. `--test` is a single search, in one location. With `--show`,
 `--location` and `--role` become display filters. `--status` never changes what is fetched.
 
 ## How it works
@@ -80,8 +79,7 @@ only display saved jobs (no API calls, no cost). To fetch with a filter, add `--
 - Duplicates are found by listing ID/URL first (tracking parameters, slugs and `www` ignored), then by
   normalised title + company + city. Two different listing IDs from the same portal are never merged.
   When one job appears on several portals, sources are combined and the longest description is kept.
-- Chennai and Remote are always searched. Bangalore is searched only when they total fewer than
-  `PRIMARY_TARGET` unique jobs, and it stops as soon as the shortfall is filled.
+- Chennai and Bangalore are searched on every run (Adzuna: Chennai only).
 - Failed, partial and skipped searches are reported as **incomplete**, never as "zero jobs".
   Details go to `scraper_errors.log`.
 
@@ -92,10 +90,25 @@ only display saved jobs (no API calls, no cost). To fetch with a filter, add `--
    is not relevant go to `archived_jobs.csv`. Add `--older-than 14` to also clear stale unreviewed jobs.
 3. Run `python fetch_jobs.py` for the day's new search.
 
-Interested, Saved, Interview and Rejected jobs are never moved. Nothing is deleted: moved rows keep all their
+Interested, Saved, Interview, Offer and Rejected jobs are never moved. Nothing is deleted: moved rows keep all their
 columns plus `archived_date` and `archive_reason`, and a safety copy `jobs_raw.csv.bak` is made each time.
 Moved jobs are remembered, so later searches do not add them back as new. Update an applied job's status
 (for example to Interview) directly in `applied_jobs.csv`.
+
+## Excel job tracker (needs `DATABASE_URL`)
+
+Tap any button on a job (Interested, Saved, Applied, Rejected, Archived) and it is recorded in `job_tracker.xlsx`.
+Jobs are grouped under a date and time heading for each run, newest first, with status, company, role, link and
+description. After **Applied**, the job also gets **Interview** and **Offer** buttons.
+- Telegram: send `/report` to the bot. Each scheduled run also sends the file first if anything changed.
+- Mac: `python fetch_jobs.py --sync-csv` writes it to the project folder.
+
+**Pausing:** send `/pause` to stop the scheduled searches until you send `/resume`, or `/pause 1` to stop
+for today only. While paused, a scheduled run saves your button taps and stops before searching, so it uses no Apify
+credit. Searches you start on your Mac are not affected.
+
+It is a report: change statuses with the buttons (or in `jobs_raw.csv`), not in this file.
+Taps and commands are answered at the next run unless you set up the instant service (`GITHUB_ACTIONS.md`, section 8).
 
 ## Telegram alerts and shared storage (optional)
 

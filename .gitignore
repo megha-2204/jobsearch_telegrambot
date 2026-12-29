@@ -9,6 +9,7 @@ __pycache__/
 jobs_raw.csv
 search_history.csv
 applied_jobs.csv
+job_tracker.xlsx
 archived_jobs.csv
 *.bak
 scraper_errors.log

@@ -69,3 +69,36 @@ Without this, links in Telegram open the job page directly and nothing is record
 4. Run the workflow. New Telegram messages now link through the tracker: opening one marks the job
    **Opened** (only if it was still Not Reviewed) and forwards you to the job page. Tap **Applied** when you apply.
 Messages sent before step 3 keep their direct links. Remove the two secrets to switch tracking off.
+
+## 8. Instant button taps and /report (Vercel, free)
+Without this, taps and `/report` wait for the next run. This is a second Vercel project, next to the click tracker.
+1. vercel.com → **Add New → Project** → import this repository again, with a new name such as `jobsearch-bot`.
+   * **Root Directory**: leave as the repository root   (Framework preset: Other)
+   * **Environment Variables**: `DATABASE_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (same values as in GitHub),
+     and `TELEGRAM_WEBHOOK_SECRET` = a new random secret (`python3 -c "import secrets; print(secrets.token_hex(24))"`)
+   * Deploy.
+2. On your Mac put `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` and the same `TELEGRAM_WEBHOOK_SECRET` in `.env`, then run
+   `python telegram_bot.py set-webhook https://YOUR-ADDRESS.vercel.app/api/telegram`
+3. Send `/report` to the bot. It should answer within seconds. If not, run `python telegram_bot.py info`.
+
+The scheduled run then logs "Could not poll Telegram updates: 409"; that is expected, because the taps are already saved.
+To go back to polling: `python telegram_bot.py delete-webhook`.
+
+## 9. Start the runs on time (cron-job.org, free)
+GitHub's own schedule can be hours late. An outside scheduler presses "Run workflow" for you at the exact time.
+1. GitHub → your profile picture → **Settings → Developer settings → Personal access tokens → Fine-grained tokens →
+   Generate new token**. Repository access: **only this repository**. Permissions: **Actions = Read and write**, nothing
+   else. Note the expiry date: the runs stop when the token expires, so set a reminder to renew it.
+2. On cron-job.org create an account, then **Create cronjob**:
+   * URL: `https://api.github.com/repos/megha-2204/jobsearch_telegrambot/actions/workflows/job-alerts.yml/dispatches`
+   * Schedule: every day at 08:00 and 16:00, time zone **Asia/Kolkata**
+   * Advanced: request method **POST**, request body `{"ref":"main"}`, and these headers:
+     `Authorization` = `Bearer YOUR-TOKEN`, `Accept` = `application/vnd.github+json`, `Content-Type` = `application/json`
+   * Turn on the notification for failed executions.
+3. Press **Test run**. Success is status **2xx**, and a new run appears in the **Actions** tab. (401 = wrong token,
+   404 = wrong address or the token lacks access.)
+4. Only after that works: repository → **Settings → Secrets and variables → Actions → Variables → New repository
+   variable** `EXTERNAL_SCHEDULER` = `true`. GitHub's late runs are then skipped, so you do not pay for each search twice.
+
+Jobs arrive when the search finishes, up to about 20 minutes after the start. For jobs *by* 8:00, schedule 07:40 and 15:40.
+To go back: delete the variable and the cron job.

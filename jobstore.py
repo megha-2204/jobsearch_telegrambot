@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 # Notification states (column telegram_notification_status)
 N_PENDING, N_SENDING, N_SENT, N_FAILED = "pending", "sending", "sent", "failed"
@@ -36,6 +36,10 @@ DB_ONLY = [
 # Fields the CSV must never overwrite once the job exists (tracking is owned by the database).
 PROTECTED = {"job_id", "application_status", "first_seen_date", "first_seen_run",
              "telegram_notified_at", "telegram_notification_status"}
+
+
+# Statuses that mean an application was sent. The first one records `applied_date` (kept in extra_json).
+APPLIED_STATUSES = ("Applied", "Interview", "Offer")
 
 
 def utc_now() -> str:
@@ -206,9 +210,14 @@ class JobStore:
             if row["application_status"] == status:
                 return {"result": "unchanged", "row": row, "previous": status}
             now = utc_now()
+            extras = json.loads(row["extra_json"]) if row["extra_json"] else {}
+            if status in APPLIED_STATUSES and not extras.get("applied_date"):
+                extras["applied_date"] = date.today().isoformat()
+            extra_json = json.dumps(extras, ensure_ascii=False) if extras else ""
             s.x("UPDATE jobs SET application_status = ?, status_updated_at = ?, status_source = ?, "
-                "updated_at = ? WHERE job_id = ?", (status, now, source, now, job_id))
-            new = dict(row, application_status=status, status_updated_at=now, status_source=source)
+                "extra_json = ?, updated_at = ? WHERE job_id = ?", (status, now, source, extra_json, now, job_id))
+            new = dict(row, application_status=status, status_updated_at=now, status_source=source,
+                       extra_json=extra_json)
             return {"result": "updated", "row": new, "previous": row["application_status"]}
 
     def archive_job(self, job_id: str, reason: str, today: str, source: str) -> dict:

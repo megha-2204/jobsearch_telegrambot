@@ -14,6 +14,7 @@ from test_fetch_jobs import T, NAUKRI, LINKEDIN, mkrow, write_master, read, fj, 
 import telegram_bot as tb  # noqa: E402
 from jobstore import JobStore, _Session  # noqa: E402
 
+TelegramClient = tb.TelegramClient
 TOKEN, CHAT, ME = "123456:SECRET-TOKEN-VALUE", "555", 555
 
 
@@ -25,7 +26,7 @@ def li(n, title="Python Data Engineer", company=None):
 
 class FakeTG:
     def __init__(self):
-        self.sent, self.answers, self.edits = [], [], []
+        self.sent, self.answers, self.edits, self.docs = [], [], [], []
         self.fail_all, self.fail_once = False, set()
         self.n = 0
 
@@ -42,6 +43,11 @@ class FakeTG:
         self.n += 1
         self.sent.append({"chat": chat_id, "text": text, "markup": reply_markup, "mode": parse_mode})
         return 1000 + self.n
+
+    def send_document(self, chat_id, filename, content, caption=""):
+        if self.fail_all:
+            raise tb.TelegramError("sendDocument: 502 boom")
+        self.docs.append((filename, content, caption))
 
     def answer_callback(self, cid, text="", alert=False):
         self.answers.append((cid, text, alert))
@@ -62,7 +68,7 @@ class FakeTG:
 class S(T):
     ENV = ("DATABASE_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ENABLED", "TELEGRAM_NOTIFY_NO_NEW",
            "TELEGRAM_NOTIFY_ERRORS", "TELEGRAM_SEND_DELAY_SECS", "TELEGRAM_ALLOWED_USER_IDS", "TIMEZONE", "TZ",
-           "TELEGRAM_NOTIFY_MANUAL_FINDS", "TELEGRAM_UPDATE_MODE", "JOB_TITLES", "PRIMARY_TARGET",
+           "TELEGRAM_NOTIFY_MANUAL_FINDS", "TELEGRAM_UPDATE_MODE", "JOB_TITLES",
            "RAPIDAPI_KEY", "BACKUP_SOURCES", "JSEARCH_MAX_REQUESTS_PER_RUN", "JOBSPY_SITES")
 
     def setUp(self):
@@ -78,7 +84,7 @@ class S(T):
 
         def fake(ctx, source, run_input):
             self.calls.append(source)
-            v = self.items[source]
+            v = self.items.get(source, [])
             if isinstance(v, Exception):
                 raise v
             return list(v)
@@ -95,13 +101,11 @@ class S(T):
     @property
     def cloud_env(self):
         return {"DATABASE_URL": f"sqlite:///{self.db_path}", "APIFY_TOKEN": "t", "JOB_TITLES": "Data Engineer",
-                "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": CHAT, "TELEGRAM_SEND_DELAY_SECS": "0",
-                "PRIMARY_TARGET": "1"}
+                "TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": CHAT, "TELEGRAM_SEND_DELAY_SECS": "0"}
 
     @property
     def mac_env(self):                         # manual runs: database yes, Telegram settings NOT present
-        return {"DATABASE_URL": f"sqlite:///{self.db_path}", "APIFY_TOKEN": "t", "JOB_TITLES": "Data Engineer",
-                "PRIMARY_TARGET": "1"}
+        return {"DATABASE_URL": f"sqlite:///{self.db_path}", "APIFY_TOKEN": "t", "JOB_TITLES": "Data Engineer"}
 
     def notify(self, *extra, env=None):
         os.environ.update(env or self.cloud_env)
@@ -294,22 +298,22 @@ class Scheduled(S):
         self.assertNotIn("No new jobs since", self.tg.notices()[0])
         self.assertIn("incomplete", self.tg.notices()[0])
 
-    def test_13c_bangalore_fallback_still_works(self):
-        stages = []
-        real = fj.run_stage
+    def test_13c_every_run_searches_chennai_and_bangalore_fully(self):
+        stages, limits = [], set()
+        real, real_input = fj.run_stage, fj.build_input
 
         def spy(ctx, loc_key, *a, **k):
             stages.append(loc_key)
             return real(ctx, loc_key, *a, **k)
-        self.items["linkedin"] = []
-        with mock.patch.object(fj, "run_stage", spy):
-            self.notify(env={**self.cloud_env, "PRIMARY_TARGET": "5"})
-        self.assertEqual(stages, ["Chennai", "Remote", "Bangalore"])
-        stages.clear()
-        self.items["linkedin"] = [li(1), li(2), li(3), li(4), li(5)]
-        with mock.patch.object(fj, "run_stage", spy):
-            self.notify(env={**self.cloud_env, "PRIMARY_TARGET": "2"})
-        self.assertEqual(stages, ["Chennai", "Remote"])
+
+        def spy_input(source, title, loc_key, limit, days):
+            limits.add((loc_key, limit))
+            return real_input(source, title, loc_key, limit, days)
+        self.items["linkedin"] = [li(n) for n in range(1, 9)]           # plenty of jobs elsewhere
+        with mock.patch.object(fj, "run_stage", spy), mock.patch.object(fj, "build_input", spy_input):
+            self.notify()
+        self.assertEqual(stages, ["Chennai", "Bangalore"])
+        self.assertEqual(limits, {("Chennai", 25), ("Bangalore", 25)})
 
     def test_scheduled_run_keeps_in_database_what_it_found_when_telegram_is_down(self):
         self.items["linkedin"] = [li(1)]
@@ -388,8 +392,7 @@ class Manual(S):
 
     def test_existing_csv_jobs_are_baselined_not_flooded_to_telegram(self):
         self.items["linkedin"] = [li(1), li(2)]
-        self.manual("--summary-only", env={"APIFY_TOKEN": "t", "JOB_TITLES": "Data Engineer", "DATABASE_URL": "",
-                                           "PRIMARY_TARGET": "1"})              # life before the cloud setup
+        self.manual("--summary-only", env={"APIFY_TOKEN": "t", "JOB_TITLES": "Data Engineer", "DATABASE_URL": ""})              # life before the cloud setup
         self.manual("--sync-csv")                                               # one-time import
         self.assertEqual({r["telegram_notification_status"] for r in self.store().all_jobs()}, {"baseline"})
         self.items["linkedin"] = [li(1), li(2), li(3)]
@@ -605,6 +608,115 @@ class Buttons(S):
         self.assertEqual(r("C", "B", "x", "2026-01-02", "2026-01-03"), "C")
         self.assertEqual(r("C", "B", "x", "2026-01-04", "2026-01-03"), "B")
 
+    def test_buttons_after_applying_offer_next_stages(self):
+        labels = lambda cur: [b["text"] for r in tb.keyboard("j", cur)["inline_keyboard"] for b in r]
+        self.assertNotIn("Interview", labels(None))
+        self.assertEqual(labels("A"), ["✅ Applied", "Interview", "Offer", "Rejected", "Archived"])
+        self.assertIn("✅ Interview", labels("N"))
+
+    def msg(self, text, user=ME, chat=ME):
+        return tb.handle_update({"update_id": 2, "message": {"text": text, "from": {"id": user}, "chat": {"id": chat}}},
+                                self.store(), self.tg, self.cfg())
+
+    def sheet(self, content):
+        import openpyxl
+        return openpyxl.load_workbook(io.BytesIO(content)).active
+
+    def test_report_records_every_button_under_run_headings(self):
+        self.items["linkedin"] = [li(n) for n in range(1, 8)]
+        self.notify()
+        ids = [j["job_id"] for j in self.store().all_jobs()]
+        for n, jid in enumerate(ids):                                  # 4 from 8 AM, 3 from 4 PM
+            t = datetime(2026, 12, 29, 8 if n < 4 else 16, n).astimezone().isoformat(timespec="seconds")
+            self.store().set_fields(jid, {"telegram_notified_at": t})
+        for jid, code in zip(ids, "ISARXA"):                           # the 7th job is not tapped
+            self.tap(jid, code)
+        self.assertEqual(self.msg("/report")["action"], "report")
+        name, content, caption = self.tg.docs[-1]
+        self.assertEqual(name, "job_tracker.xlsx")
+        self.assertIn("6 jobs recorded", caption)
+        col = [c.value for c in self.sheet(content)["A"]]
+        self.assertEqual(col[1], "Jobs sent on 29 Dec 2026, 04:04 PM  (2 recorded)")
+        self.assertEqual(sorted(col[2:4]), ["Applied", "Archived"])
+        self.assertEqual(col[4], "Jobs sent on 29 Dec 2026, 08:00 AM  (4 recorded)")
+        self.assertEqual(sorted(col[5:]), ["Applied", "Interested", "Rejected", "Saved"])
+
+    def test_report_row_contents_and_no_formula_injection(self):
+        job = self.one_job()["job_id"]
+        self.store().set_fields(job, {"company": "=1+1", "job_description": "<p>SQL\x07 &amp; ETL</p>"})
+        self.tap(job, "A"); self.tap(job, "N"); self.msg("report")
+        ws = self.sheet(self.tg.docs[-1][1])
+        row = dict(zip([c.value for c in ws[1]], ws[3]))
+        self.assertEqual((row["Status"].value, row["Applied on"].value), ("Interview", date.today().isoformat()))
+        self.assertEqual((row["Company"].value, row["Company"].data_type), ("=1+1", "s"))
+        self.assertEqual(row["Description"].value, "SQL & ETL")
+        self.assertTrue(row["Job link"].hyperlink.target.startswith("https://www.linkedin.com/"))
+
+    def test_commands_empty_report_help_and_strangers(self):
+        self.one_job()
+        self.msg("/report@my_bot")
+        self.assertIn("Nothing recorded yet", self.tg.sent[-1]["text"])
+        self.assertEqual(self.msg("hello")["action"], "help")
+        n = len(self.tg.sent)
+        self.assertEqual(self.msg("/report", user=999)["action"], "ignored")
+        self.assertEqual(self.msg("/report", chat=-1)["action"], "ignored")
+        self.assertEqual((len(self.tg.sent), self.tg.docs), (n, []))
+
+    def test_pause_stops_all_searches_until_resume(self):
+        job = self.one_job()["job_id"]
+        self.assertEqual(self.msg("/pause")["action"], "pause")
+        self.calls.clear()
+        self.tap(job, "S")
+        code, out = self.notify()
+        self.assertEqual((code, self.calls), (0, []))
+        self.assertIn("Paused", out)
+        self.assertEqual(len(self.tg.docs), 1)                         # taps are still recorded and reported
+        self.assertEqual(self.msg("/pause", user=999)["action"], "ignored")
+        self.msg("/resume"); self.notify()
+        self.assertTrue(self.calls)
+
+    def test_pause_today_ends_by_itself_and_other_numbers_are_refused(self):
+        store, today = self.store(), date.today()
+        self.msg("/pause 1")
+        self.assertTrue(tb.is_paused(store, today))
+        self.assertFalse(tb.is_paused(store, today + timedelta(days=1)))
+        self.msg("/resume")
+        for bad in ("7", "0", "abc"):
+            self.msg("/pause " + bad)
+            self.assertFalse(tb.is_paused(store), bad)
+            self.assertIn("Nothing changed", self.tg.sent[-1]["text"])
+
+    def test_pause_read_by_polling_stops_that_same_run(self):
+        self.tg.get_updates = lambda offset=0: [{"update_id": 9, "message": {
+            "text": "/pause 1", "date": int(time.time()), "from": {"id": ME}, "chat": {"id": ME}}}]
+        self.notify(env={**self.cloud_env, "TELEGRAM_UPDATE_MODE": "poll"})
+        self.assertEqual(self.calls, [])
+
+    def test_scheduled_run_sends_tracker_only_when_changed_and_retries(self):
+        job = self.one_job()["job_id"]
+        self.assertEqual(self.tg.docs, [])
+        self.tap(job, "S")
+        self.tg.fail_all = True; self.notify()
+        self.tg.fail_all = False; self.notify(); self.notify()
+        self.assertEqual(len(self.tg.docs), 1)
+        self.tap(job, "A"); self.notify()
+        self.assertEqual(len(self.tg.docs), 2)
+
+    def test_tracker_written_on_sync_and_survives_archive(self):
+        job = self.one_job()["job_id"]
+        self.tap(job, "A")
+        self.manual("--sync-csv"); self.manual("--archive"); self.manual("--sync-csv")
+        ws = self.sheet(fj.MASTER_CSV.with_name(fj.TRACKER_NAME).read_bytes())
+        self.assertEqual((ws.max_row, ws["A3"].value), (3, "Applied"))
+
+    def test_send_document_uploads_file_as_multipart(self):
+        http = mock.Mock(); http.post.return_value.json.return_value = {"ok": True, "result": {}}
+        with mock.patch.object(tb, "TelegramClient", TelegramClient):
+            tb.TelegramClient(TOKEN, http).send_document(CHAT, "a.csv", b"x", "c")
+        kw = http.post.call_args.kwargs
+        self.assertEqual(kw["files"]["document"][:2], ("a.csv", b"x"))
+        self.assertNotIn("json", kw)
+
     def test_polling_mode_processes_queued_taps(self):
         job = self.one_job()
         self.tg.get_updates = lambda offset=0: [dict(self.cb(f"js:A:{job['job_id']}"), update_id=41)]
@@ -640,7 +752,7 @@ class Backups(S):
         self.spy_calls = {"jobspy": 0}
 
     def env(self, **kw):
-        return {**self.cloud_env, "RAPIDAPI_KEY": "k", "PRIMARY_TARGET": "1", **kw}
+        return {**self.cloud_env, "RAPIDAPI_KEY": "k", **kw}
 
     def jobspy_ok(self, items):
         def f(ctx, title, loc, limit):

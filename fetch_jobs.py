@@ -5,8 +5,7 @@ Fetches Data Engineering job listings from Naukri, LinkedIn (via Apify
 Actors) and optionally Adzuna, de-duplicates them, keeps a master CSV
 (jobs_raw.csv) and prints an organised summary. You review and apply manually.
 
-Location priority: Chennai -> Remote India -> Bangalore (fallback only when the
-first two together give fewer than PRIMARY_TARGET unique jobs).
+Locations searched on every run: Chennai and Bangalore (Remote India only with --location Remote).
 
 Run `python fetch_jobs.py --help` for options.
 Requires Python 3.11+ (apify-client 3.6.0 requirement).
@@ -55,7 +54,7 @@ TEST_MAX_PER_SEARCH = 5       # --test requests only this many per portal
 MAX_ATTEMPTS = 3              # 1 try + 2 retries for temporary failures
 BREAKER_THRESHOLD = 3         # consecutive failures before a portal is switched off for the run
 
-STATUS_VALUES = ["Not Reviewed", "Opened", "Interested", "Saved", "Applied", "Interview", "Rejected"]
+STATUS_VALUES = ["Not Reviewed", "Opened", "Interested", "Saved", "Applied", "Interview", "Offer", "Rejected"]
 EXPERIENCE_CHOICES = ["all", "fresher", "0-2", "2-4", "4-6"]
 
 # Location definitions. Each portal gets its own parameter (the Actors differ).
@@ -72,11 +71,12 @@ LOCATIONS = {
         "adzuna": None,   # Adzuna is used for Chennai only (for now)
     },
     "Bangalore": {
-        "label": "Bangalore", "priority": "Fallback", "remote": False,
+        "label": "Bangalore", "priority": "Primary", "remote": False,
         "naukri": "Bengaluru",
         "linkedin": "Bengaluru, Karnataka", "adzuna": None,
     },
 }
+SEARCH_LOCATIONS = ["Chennai", "Bangalore"]     # searched on every full run; others only with --location
 LOCATION_ORDER = {"Chennai": 0, "Remote India": 1, "Bangalore": 2}
 LOC_ALIASES = {
     "chennai": "Chennai", "remote": "Remote", "remote india": "Remote", "remote-india": "Remote",
@@ -909,7 +909,6 @@ class Context:
         self.disabled: dict[str, str] = {}
         self.cost = 0.0
         self.interrupted = False
-        self.bangalore_note = ""
         self.progress_n = 0
         self.progress_total = 0
         self.lock = threading.Lock()   # guards shared counters when searches run in parallel
@@ -917,7 +916,7 @@ class Context:
         self.time_limited = False      # True when the time budget stopped the search early
 
     def primary_total(self) -> int:
-        return self.stage_counts["Chennai"] + self.stage_counts["Remote"]
+        return sum(self.stage_counts.values())
 
 
 def missing_credentials(ctx: Context, source: str) -> str:
@@ -1266,7 +1265,7 @@ def backups_available(ctx) -> bool:
 STATUS_WORD = {"ok": "OK", "zero": "0 results", "partial": "PARTIAL", "failed": "FAILED", "skipped": "SKIPPED"}
 
 
-def run_stage(ctx: Context, loc_key: str, titles: list, limit_cap: int, shortfall=None) -> None:
+def run_stage(ctx: Context, loc_key: str, titles: list, limit_cap: int) -> None:
     ctx.stage_ran[loc_key] = True
     label = LOCATIONS[loc_key]["label"]
     applicable = [s for s in ctx.sources if s != "adzuna" or LOCATIONS[loc_key]["adzuna"]]
@@ -1283,9 +1282,9 @@ def run_stage(ctx: Context, loc_key: str, titles: list, limit_cap: int, shortfal
             active.append(s)
     apify_applicable = [s for s in applicable if s in APIFY_SOURCES]
     # SEARCH_WORKERS > 1: start the searches of this stage in parallel (results are still processed in
-    # the usual order). The Bangalore shortfall stage stays sequential so it stops as soon as it has enough.
+    # the usual order).
     pool, futures = None, {}
-    if ctx.st.get("workers", 1) > 1 and shortfall is None and active:
+    if ctx.st.get("workers", 1) > 1 and active:
         from concurrent.futures import ThreadPoolExecutor
         if any(s in APIFY_SOURCES for s in active):
             get_client(ctx)                        # create the shared client once, before the threads
@@ -1293,7 +1292,7 @@ def run_stage(ctx: Context, loc_key: str, titles: list, limit_cap: int, shortfal
         futures = {(t, s): pool.submit(execute_search, ctx, s, t, loc_key, limit_cap)
                    for t in titles for s in active}
     try:
-        _run_stage_loop(ctx, loc_key, label, titles, active, apify_applicable, limit_cap, shortfall, futures)
+        _run_stage_loop(ctx, loc_key, label, titles, active, apify_applicable, limit_cap, futures)
     finally:
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -1308,24 +1307,18 @@ def out_of_time(ctx: Context) -> bool:
     return ctx.interrupted
 
 
-def _run_stage_loop(ctx, loc_key, label, titles, active, apify_applicable, limit_cap, shortfall, futures):
+def _run_stage_loop(ctx, loc_key, label, titles, active, apify_applicable, limit_cap, futures):
     for title in titles:
         apify_outs = []
         for s in active:
             if ctx.interrupted or out_of_time(ctx):
                 return
-            limit = limit_cap
-            if shortfall is not None:
-                remaining = shortfall - ctx.stage_counts[loc_key]
-                if remaining <= 0:
-                    return
-                limit = min(limit_cap, max(5, remaining))
             ctx.progress_n += 1
             tag = f"[{ctx.progress_n:>2}/{ctx.progress_total}]"
             print(f"{tag} {label:<12} | {title:<24} | {SOURCE_LABEL[s]:<8} ...", end=" ", flush=True)
             fut = futures.get((title, s))
             if fut is None:
-                out, recs = execute_search(ctx, s, title, loc_key, limit)
+                out, recs = execute_search(ctx, s, title, loc_key, limit_cap)
             else:
                 from concurrent.futures import TimeoutError as FutureTimeout
                 left = (ctx.deadline - datetime.now()).total_seconds() if ctx.deadline else None
@@ -1344,13 +1337,7 @@ def _run_stage_loop(ctx, loc_key, label, titles, active, apify_applicable, limit
                 detail += f" ({out.note[:70]})"
             print(f"{STATUS_WORD[out.status]}: {detail}", flush=True)
         if not ctx.interrupted and not out_of_time(ctx):
-            blimit = limit_cap
-            if shortfall is not None:
-                remaining = shortfall - ctx.stage_counts[loc_key]
-                if remaining <= 0:
-                    return
-                blimit = min(limit_cap, max(5, remaining))
-            run_backups(ctx, loc_key, title, blimit, apify_outs, apify_applicable)
+            run_backups(ctx, loc_key, title, limit_cap, apify_outs, apify_applicable)
 
 
 def estimate_cost(ctx: Context, runs_by_source: dict, limit: int) -> float:
@@ -1390,17 +1377,12 @@ def job_lines(row: dict, new: bool) -> list:
 
 
 def print_listing(rows, new_ids: set, rel: Relevance, limit: int, new_only: bool) -> None:
-    primary = sorted([r for r in rows if r["location_priority"] != "Fallback"], key=lambda r: row_sort_key(r, rel))
-    fallback = sorted([r for r in rows if r["location_priority"] == "Fallback"], key=lambda r: row_sort_key(r, rel))
-    sections = [("NEW JOBS (Chennai + Remote India)", [r for r in primary if r["job_id"] in new_ids])]
+    rows = sorted(rows, key=lambda r: row_sort_key(r, rel))
+    sections = [("NEW JOBS", [r for r in rows if r["job_id"] in new_ids])]
     if not new_only:
-        sections.append(("PREVIOUSLY DISCOVERED JOBS (Chennai + Remote India)",
-                         [r for r in primary if r["job_id"] not in new_ids]))
-    sections.append(("BANGALORE FALLBACK JOBS (lower priority)", fallback))
+        sections.append(("PREVIOUSLY DISCOVERED JOBS", [r for r in rows if r["job_id"] not in new_ids]))
     shown = 0
     for name, items in sections:
-        if new_only and name.startswith("BANGALORE"):
-            items = [r for r in items if r["job_id"] in new_ids]
         bar("=")
         print(f"{name}: {len(items)}")
         bar("=")
@@ -1470,26 +1452,15 @@ def print_run_summary(ctx: Context, rows: list, new_ids: set) -> dict:
     print("       PERSONAL JOB SEARCH RESULTS")
     print("=" * W)
     print()
-    target = ctx.st["target"]
-    if ctx.stage_ran["Chennai"] or ctx.stage_ran["Remote"]:
-        print("PRIMARY LOCATION SEARCH\n")
-        for key, lab in (("Chennai", "Chennai"), ("Remote", "Remote India")):
-            if ctx.stage_ran[key]:
-                issues = stage_issues(ctx, key)
-                flag = f"   <-- INCOMPLETE ({len(issues)} search(es) failed/partial/skipped)" if issues else ""
-                print(f"{lab:<13} : {ctx.stage_counts[key]} unique jobs{flag}")
-            else:
-                print(f"{lab:<13} : NOT SEARCHED")
-        print(f"\nPrimary Total : {ctx.primary_total()} unique jobs (target {target})")
-    bang = ctx.stage_ran["Bangalore"]
-    print()
-    if bang:
-        issues = stage_issues(ctx, "Bangalore")
-        flag = f"  <-- INCOMPLETE ({len(issues)} search(es) failed/partial/skipped)" if issues else ""
-        print(f"Bangalore Search: RUN (fallback){flag}")
-        print(f"Bangalore jobs  : {ctx.stage_counts['Bangalore']} unique jobs")
-    else:
-        print(f"Bangalore Search: {ctx.bangalore_note or 'NOT RUN'}")
+    print("LOCATION SEARCH\n")
+    for key, loc in LOCATIONS.items():
+        if ctx.stage_ran[key]:
+            issues = stage_issues(ctx, key)
+            flag = f"   <-- INCOMPLETE ({len(issues)} search(es) failed/partial/skipped)" if issues else ""
+            print(f"{loc['label']:<13} : {ctx.stage_counts[key]} unique jobs{flag}")
+        elif key in SEARCH_LOCATIONS:
+            print(f"{loc['label']:<13} : NOT SEARCHED")
+    print(f"\nTotal         : {ctx.primary_total()} unique jobs")
     print()
     bar()
     print("PORTAL SUMMARY")
@@ -1549,7 +1520,6 @@ def load_settings() -> dict:
     sources = [s.strip().lower() for s in g("ENABLED_SOURCES", "naukri,linkedin,adzuna").split(",")]
     try:
         per = int(g("MAX_JOBS_PER_SEARCH", str(HARD_MAX_PER_SEARCH)) or HARD_MAX_PER_SEARCH)
-        target = int(g("PRIMARY_TARGET", "100") or 100)
         days = int(g("DEFAULT_DAYS") or DEFAULT_DAYS_BACK)
         sal = float(g("MIN_SALARY_LPA", "0") or 0)
         timeout = int(g("RUN_TIMEOUT_SECS", "300") or 300)
@@ -1563,7 +1533,7 @@ def load_settings() -> dict:
         raise SystemExit(f"ERROR: DEFAULT_EXPERIENCE must be one of {EXPERIENCE_CHOICES}")
     return {
         "apify_token": g("APIFY_TOKEN"), "adzuna_id": g("ADZUNA_APP_ID"), "adzuna_key": g("ADZUNA_APP_KEY"),
-        "target": max(1, target), "per_search": max(1, min(per, HARD_MAX_PER_SEARCH)),
+        "per_search": max(1, min(per, HARD_MAX_PER_SEARCH)),
         "titles": titles[:MAX_TITLES], "titles_dropped": titles[MAX_TITLES:],
         "sources": [s for s in sources if s in SOURCE_LABEL], "days": max(0, days), "experience": exp,
         "min_salary": max(0.0, sal), "exclude_missing": env_bool(g("EXCLUDE_MISSING")),
@@ -1583,7 +1553,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Modes
-  (no options)        full priority search: Chennai -> Remote India -> Bangalore only if short of target
+  (no options)        full priority search: Chennai and Bangalore
   --test              one search combination (first title x first location, or your --role/--location)
   --location/--role   restrict a search to one location and/or one title
   --show              display saved jobs, NO API calls (--location/--role then act as display filters)
@@ -1596,7 +1566,7 @@ Add --search to force a fetch together with them.
 Archive
   --archive           move Applied jobs to applied_jobs.csv and irrelevant unreviewed jobs to archived_jobs.csv
   --archive --older-than 14   also move unreviewed jobs posted more than 14 days ago
-  --archive --dry-run  preview only. Other statuses (Interested, Saved, Interview, Rejected) are never moved.
+  --archive --dry-run  preview only. Other statuses (Interested, Saved, Interview, Offer, Rejected) are never moved.
 
 Shared database (optional, set DATABASE_URL)
   (no option) / --archive / --show   sync the CSV files with the shared database before and after
@@ -1607,7 +1577,7 @@ Shared database (optional, set DATABASE_URL)
 Combination rules
   --show cannot be combined with --test, --search or --dry-run.
   --test cannot be combined with --dry-run.
-  --test ignores the PRIMARY_TARGET/Bangalore logic (it is a single search).
+  --test is a single search.
   --status is a display filter and never affects what is fetched.
 """)
     p.add_argument("--test", action="store_true", help="run a single search combination")
@@ -1623,7 +1593,6 @@ Combination rules
     p.add_argument("--exclude-missing", action="store_true",
                    help="with a filter active, also drop jobs whose date/experience/salary is unknown")
     p.add_argument("--sources", help="comma-separated portals to use: naukri,linkedin,adzuna")
-    p.add_argument("--target", type=int, help="override PRIMARY_TARGET for this run")
     p.add_argument("--limit", type=int, default=0, help="print at most N jobs in the listing")
     p.add_argument("--summary-only", action="store_true", help="skip the per-job listing")
     p.add_argument("--archive", action="store_true",
@@ -1713,8 +1682,6 @@ def do_search(args, st, flt, rel) -> int:
         raise SystemExit("ERROR: no valid portals selected (use naukri,linkedin,adzuna).")
     titles = [args.role] if args.role else st["titles"]
     ctx = Context(st, args, rel, flt, titles, sources)
-    if args.target:
-        st["target"] = max(1, args.target)
     limit_cap = TEST_MAX_PER_SEARCH if args.test else st["per_search"]
     if st["titles_dropped"]:
         print(f"Note: only the first {MAX_TITLES} job titles are used; ignored: {', '.join(st['titles_dropped'])}")
@@ -1728,10 +1695,10 @@ def do_search(args, st, flt, rel) -> int:
         stages = [(resolve_location(args.location), titles)]
         mode = "single-location"
     else:
-        stages = [("Chennai", titles), ("Remote", titles)]
+        stages = [(loc_key, titles) for loc_key in SEARCH_LOCATIONS]
         mode = "priority"
     runs_by_source = {}
-    for loc_key, tl in stages + ([("Bangalore", titles)] if mode == "priority" else []):
+    for loc_key, tl in stages:
         for s in sources:
             if s == "adzuna" and not LOCATIONS[loc_key]["adzuna"]:
                 continue
@@ -1750,8 +1717,6 @@ def do_search(args, st, flt, rel) -> int:
         print(f"Titles          : {', '.join(titles) if mode != 'test' else titles[0]}")
         for k, tl in stages:
             print(f"Search          : {LOCATIONS[k]['label']} x {len(tl)} title(s)")
-        if mode == "priority":
-            print(f"Fallback        : Bangalore only if Chennai+Remote < {st['target']} unique jobs")
         print(f"Portals         : {', '.join(SOURCE_LABEL[s] for s in sources)}")
         if st["backups"]:
             print(f"Backups         : {', '.join(SOURCE_LABEL[s] for s in st['backups'])} (only if Naukri and LinkedIn both fail)")
@@ -1760,7 +1725,7 @@ def do_search(args, st, flt, rel) -> int:
             if r:
                 print(f"  - {SOURCE_LABEL[s]} would be skipped ({r})")
         print(f"Jobs per search : {limit_cap} per portal")
-        print(f"Actor/API runs  : up to {sum(runs_by_source.values())} (incl. Bangalore if needed)")
+        print(f"Actor/API runs  : up to {sum(runs_by_source.values())}")
         print(f"Worst-case cost : about ${est:.2f} (Apify FREE-plan rates)")
         return 0
 
@@ -1793,24 +1758,6 @@ def do_search(args, st, flt, rel) -> int:
             run_stage(ctx, loc_key, tl, limit_cap)
             if ctx.interrupted:
                 break
-        if mode == "priority" and not ctx.interrupted:
-            short = st["target"] - ctx.primary_total()
-            issues = [o for k in ("Chennai", "Remote") for o in stage_issues(ctx, k)]
-            if short > 0:
-                print(f"\nPrimary locations gave {ctx.primary_total()} unique jobs (target {st['target']})"
-                      + (" - some searches were incomplete" if issues else "")
-                      + f". Searching Bangalore for up to {short} more...")
-                bang_runs = len(titles) * len([s for s in sources if not missing_credentials(ctx, s)
-                                               and not (s == 'adzuna' and not LOCATIONS['Bangalore']['adzuna'])])
-                ctx.progress_total += bang_runs
-                run_stage(ctx, "Bangalore", titles, limit_cap, shortfall=short)
-            else:
-                ctx.bangalore_note = f"SKIPPED\nReason         : Primary target of {st['target']} jobs achieved."
-                print(f"\nPrimary target reached ({ctx.primary_total()} >= {st['target']}); Bangalore not searched.")
-        elif mode == "test":
-            ctx.bangalore_note = "NOT RUN (test mode)"
-        elif mode == "single-location" and not args.location == "Bangalore":
-            ctx.bangalore_note = "NOT RUN (single-location search)"
     except KeyboardInterrupt:
         ctx.interrupted = True
         print("\n\nCtrl+C received - saving what has been collected so far...")
@@ -1870,7 +1817,7 @@ def do_search(args, st, flt, rel) -> int:
         "command": " ".join(sys.argv[1:]) or "(full search)", "mode": mode, "titles": "; ".join(titles),
         "chennai_unique": ctx.stage_counts["Chennai"] if ctx.stage_ran["Chennai"] else "",
         "remote_unique": ctx.stage_counts["Remote"] if ctx.stage_ran["Remote"] else "",
-        "primary_total": ctx.primary_total(), "primary_target": st["target"],
+        "primary_total": ctx.primary_total(), "primary_target": "",
         "bangalore": "searched" if ctx.stage_ran["Bangalore"] else "not searched",
         "bangalore_unique": ctx.stage_counts["Bangalore"] if ctx.stage_ran["Bangalore"] else "",
         "total_fetched": info["total_fetched"], "total_unique": len(result_rows), "new_jobs": info["new"],
@@ -2095,6 +2042,105 @@ def db_to_csv(store, folder: Path | None = None) -> int:
     return len(rows)
 
 
+TRACKER_NAME = "job_tracker.xlsx"
+TRACKER_COLUMNS = [("Status", 20), ("Status updated", 20), ("Applied on", 13), ("Company", 26), ("Role", 34),
+                   ("Location", 22), ("Job link", 45), ("Description", 70)]
+BATCH_GAP = timedelta(hours=1)      # alerts sent more than an hour apart belong to different runs
+
+
+def _local_time(value: str):
+    try:
+        return datetime.fromisoformat(value).astimezone()
+    except (TypeError, ValueError):
+        return None
+
+
+def tracker_batches(store) -> list[tuple[str, list[dict]]]:
+    """Every job with a button status, grouped by the run that sent it. -> [(heading, rows)], newest run first."""
+    from telegram_bot import BUTTONS, _clean, apply_url
+    tapped = {status for _, status in BUTTONS.values() if status}
+    fmt = "%d %b %Y, %I:%M %p"
+    batches, start, prev = [], None, None
+    dated, undated = [], []
+    for d in store.all_jobs():
+        sent = _local_time(d["telegram_notified_at"])
+        (dated if sent else undated).append((sent, d))
+    for sent, d in sorted(dated, key=lambda x: x[0]) + undated:
+        if sent is None:
+            start = None
+        elif prev is None or sent - prev > BATCH_GAP:
+            start = sent                                  # first alert of a run (also when none of it was tapped)
+        prev = sent or prev
+        status = d["application_status"] if d["application_status"] in tapped else ""
+        if d["bucket"] == "archived" and d["archive_reason"] == "Archived via Telegram":
+            status = f"{status} (archived)" if status else "Archived"
+        if not status:
+            continue
+        changed = _local_time(d["status_updated_at"])
+        when = d["archived_date"] if status == "Archived" else changed.strftime(fmt) if changed else ""
+        heading = f"Jobs sent on {start.strftime(fmt)}" if start else "Jobs not sent by the bot"
+        row = {"Status": status, "Status updated": when,
+               "Applied on": (json.loads(d["extra_json"]) if d["extra_json"] else {}).get("applied_date", ""),
+               "Company": d["company"], "Role": d["job_title"], "Location": d["location"],
+               "Job link": apply_url(d), "Description": _clean(d["job_description"], 1000)}
+        if not batches or batches[-1][0] != heading:
+            batches.append((heading, []))
+        batches[-1][1].append(row)
+    if batches and not batches[-1][0].startswith("Jobs sent"):
+        return batches[-2::-1] + batches[-1:]
+    return batches[::-1]
+
+
+def tracker_xlsx(batches) -> bytes:
+    import io
+    from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Job tracker"
+    ws.freeze_panes = "A2"
+    for col, (name, width) in enumerate(TRACKER_COLUMNS, 1):
+        c = ws.cell(1, col, name)
+        c.font, c.fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F3864")
+        ws.column_dimensions[get_column_letter(col)].width = width
+    line = 2
+    for heading, rows in batches:
+        for col in range(1, len(TRACKER_COLUMNS) + 1):
+            ws.cell(line, col).fill = PatternFill("solid", fgColor="D9E2F3")
+        ws.cell(line, 1, f"{heading}  ({len(rows)} recorded)").font = Font(bold=True)
+        line += 1
+        for row in rows:
+            for col, (name, _) in enumerate(TRACKER_COLUMNS, 1):
+                c = ws.cell(line, col, ILLEGAL_CHARACTERS_RE.sub("", row[name]))
+                c.data_type = "s"                         # scraped text starting with "=" must not become a formula
+                c.alignment = Alignment(vertical="top", wrap_text=True)
+            if row["Job link"]:
+                link = ws.cell(line, [n for n, _ in TRACKER_COLUMNS].index("Job link") + 1)
+                link.hyperlink, link.font = row["Job link"], Font(color="0563C1", underline="single")
+            ws.row_dimensions[line].height = 75
+            line += 1
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def send_tracker(store, tg, cfg, only_if_changed: bool) -> bool:
+    """Send the Excel tracker to Telegram. False when there is nothing (new) to send. Raises TelegramError."""
+    from collections import Counter
+    batches = tracker_batches(store)
+    digest = hashlib.sha256(json.dumps(batches).encode()).hexdigest()
+    if not batches or only_if_changed and store.get_kv("tracker_sent") == digest:
+        return False
+    counts = Counter(r["Status"] for _, rows in batches for r in rows)
+    caption = f"Job tracker: {sum(counts.values())} jobs recorded\n" + "\n".join(
+        f"{s}: {n}" for s, n in counts.most_common())
+    tg.send_document(cfg.chat_id, TRACKER_NAME, tracker_xlsx(batches), caption)
+    store.set_kv("tracker_sent", digest)
+    return True
+
+
 def _sync(store, new_status: str, prefer_csv: bool) -> dict:
     info = csv_to_db(store, new_status=new_status, prefer_csv=prefer_csv)
     info["jobs"] = db_to_csv(store)
@@ -2124,6 +2170,9 @@ def sync_push(store) -> None:
 
 def cmd_sync_csv(store) -> int:
     sync_pull(store)
+    path = MASTER_CSV.with_name(TRACKER_NAME)
+    path.write_bytes(tracker_xlsx(tracker_batches(store)))
+    print(f"Excel tracker: {path.name}")
     print(f"Master CSV: {MASTER_CSV.name} (applied/archived jobs: {APPLIED_CSV.name}, {ARCHIVE_CSV.name}). "
           "No search was run and no Telegram message was sent.")
     return 0
@@ -2158,6 +2207,13 @@ def run_scheduled(args, st, flt, rel, store) -> int:
     tg = tb.TelegramClient(cfg.token)
     if cfg.update_mode == "poll":
         print(f"Processed {tb.poll_updates(store, tg, cfg)} queued Telegram button tap(s).")
+    try:
+        send_tracker(store, tg, cfg, only_if_changed=True)
+    except Exception as exc:  # noqa: BLE001 - the report must never stop the search
+        log.warning("Excel tracker not sent (will retry next run): %s", exc)
+    if tb.is_paused(store):
+        print("Paused from Telegram (/pause): nothing searched, no Apify credit used. Send /resume to start again.")
+        return 0
     rc = do_search(args, st, flt, rel)
     info = st.get("_run") or {}
     if not info.get("saved_ok"):

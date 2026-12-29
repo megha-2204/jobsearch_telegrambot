@@ -48,7 +48,7 @@ class T(unittest.TestCase):
 
 class IndeedRemoved(T):
     def test_no_indeed_in_code_config_docs(self):
-        for name in ("README.md", ".env", "requirements.txt"):
+        for name in ("README.md", ".env.example", "requirements.txt"):
             self.assertNotIn("indeed", (ROOT / name).read_text(encoding="utf-8").lower(), name)
         self.assertNotIn("misceres", (ROOT / "fetch_jobs.py").read_text().lower())
 
@@ -79,7 +79,7 @@ class Kept(T):
         self.assertEqual(fj.build_input("naukri", "ETL", "Chennai", 5, 0)["location"], "Chennai")
         self.assertEqual(fj.build_input("linkedin", "ETL", "Remote", 5, 0)["location"], "India")
         self.assertEqual(set(fj.LOCATIONS), {"Chennai", "Remote", "Bangalore"})
-        self.assertEqual(fj.LOCATIONS["Bangalore"]["priority"], "Fallback")
+        self.assertEqual(fj.LOCATIONS["Bangalore"]["priority"], "Primary")
 
     def test_token_still_required_for_apify_portals(self):
         code, out = self.main("--test")

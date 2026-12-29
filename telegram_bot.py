@@ -33,8 +33,10 @@ STALE_CLAIM_MINUTES = 15
 
 # code -> (button label, status written). "X" is the archive action (it does not change the status).
 BUTTONS = {"I": ("Interested", "Interested"), "S": ("Saved", "Saved"), "A": ("Applied", "Applied"),
+           "N": ("Interview", "Interview"), "O": ("Offer", "Offer"),
            "R": ("Rejected", "Rejected"), "X": ("Archived", None)}
 LAYOUT = [["I", "S", "A"], ["R", "X"]]
+APPLIED_LAYOUT = [["A", "N", "O"], ["R", "X"]]     # shown once you have applied: what happened next
 
 
 class TelegramError(Exception):
@@ -109,9 +111,10 @@ class TelegramClient:
             http = requests
         self._http = http
 
-    def _call(self, method: str, payload: dict, _retried=False):
+    def _call(self, method: str, payload: dict, _retried=False, files=None):
+        body = {"data": payload, "files": files} if files else {"json": payload}
         try:
-            resp = self._http.post(f"{API}/bot{self._token}/{method}", json=payload, timeout=20)
+            resp = self._http.post(f"{API}/bot{self._token}/{method}", timeout=20, **body)
         except Exception as exc:  # noqa: BLE001 - never include str(exc): it contains the URL with the token
             raise TelegramError(f"network error calling {method} ({type(exc).__name__})") from None
         try:
@@ -125,7 +128,7 @@ class TelegramClient:
         retry = int((data.get("parameters") or {}).get("retry_after") or 0)
         if code == 429 and not _retried and 0 < retry <= 30:
             self._sleep(retry + 1)
-            return self._call(method, payload, _retried=True)
+            return self._call(method, payload, _retried=True, files=files)
         fatal = code in (400, 401, 403, 404) and "message is not modified" not in desc.lower()
         raise TelegramError(f"{method}: {code} {desc}", retry_after=retry, fatal=fatal,
                             transient=code == 429 or code >= 500)
@@ -138,6 +141,10 @@ class TelegramClient:
             payload["reply_markup"] = reply_markup
         return (self._call("sendMessage", payload) or {}).get("message_id")
 
+    def send_document(self, chat_id, filename, content: bytes, caption=""):
+        self._call("sendDocument", {"chat_id": chat_id, "caption": caption[:1000]},
+                   files={"document": (filename, content)})
+
     def answer_callback(self, callback_id, text="", alert=False):
         self._call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:190],
                                            "show_alert": alert})
@@ -148,11 +155,17 @@ class TelegramClient:
 
     def get_updates(self, offset=0):
         return self._call("getUpdates", {"offset": offset, "timeout": 0, "limit": 100,
-                                         "allowed_updates": ["callback_query"]}) or []
+                                         "allowed_updates": ["callback_query", "message"]}) or []
 
     def set_webhook(self, url, secret):
         return self._call("setWebhook", {"url": url, "secret_token": secret,
-                                         "allowed_updates": ["callback_query"], "drop_pending_updates": False})
+                                         "allowed_updates": ["callback_query", "message"], "drop_pending_updates": False})
+
+    def set_commands(self):
+        self._call("setMyCommands", {"commands": [
+            {"command": "report", "description": "Get the Excel job tracker"},
+            {"command": "pause", "description": "Stop searches (/pause 1 = today only)"},
+            {"command": "resume", "description": "Start searches again"}]})
 
     def delete_webhook(self):
         return self._call("deleteWebhook", {"drop_pending_updates": False})
@@ -247,7 +260,7 @@ def format_job(row: dict, today: date | None = None, cfg: Config | None = None) 
 def keyboard(job_id: str, current: str | None = None) -> dict:
     """Inline buttons. `current` is a button code to tick (after a tap)."""
     rows = []
-    for line in LAYOUT:
+    for line in APPLIED_LAYOUT if current in ("A", "N", "O") else LAYOUT:
         rows.append([{"text": ("✅ " if code == current else "") + BUTTONS[code][0],
                       "callback_data": f"{CALLBACK_PREFIX}:{code}:{job_id}"} for code in line])
     return {"inline_keyboard": rows}
@@ -319,12 +332,61 @@ def _safe(fn, *a, **kw):
         log.warning("Telegram reply failed: %s", exc)
 
 
+HELP = ("/report - your Excel job tracker\n/pause - stop searches until you send /resume\n"
+        "/pause 1 - stop for today only\n/resume - start searches again")
+
+
+def is_paused(store, today: date | None = None) -> bool:
+    """`paused_until` is the last paused day, "resume" for an open-ended pause, or empty."""
+    until = store.get_kv("paused_until")
+    return until == "resume" or bool(until) and (today or date.today()).isoformat() <= until
+
+
+def _pause(arg: str, sent: date, store) -> str:
+    if not arg:
+        store.set_kv("paused_until", "resume")
+        return "Paused until you send /resume. Scheduled runs will not search or use Apify credit."
+    if arg != "1":
+        return "Nothing changed. Use /pause 1 for today only, or /pause to stop until you send /resume."
+    store.set_kv("paused_until", sent.isoformat())
+    return (f"Paused for {sent.strftime('%d %b %Y')}. Scheduled runs will not search or use Apify credit. "
+            "They start again the next day, or when you send /resume.")
+
+
+def handle_command(msg: dict, store, tg, cfg: Config) -> dict:
+    """/report, /pause, /pause 1, /resume. Any other text from you -> the list of commands. Strangers get no answer."""
+    text = (msg.get("text") or "").strip().lower()
+    if (not text or (msg.get("from") or {}).get("id") not in cfg.allowed_ids
+            or str((msg.get("chat") or {}).get("id")) != str(cfg.chat_id)):
+        return {"action": "ignored"}
+    command, arg = text.split()[0].split("@")[0].lstrip("/"), " ".join(text.split()[1:])
+    if command == "pause":
+        sent = date.fromtimestamp(msg["date"]) if msg.get("date") else date.today()   # polling can read it late
+        _safe(tg.send_message, cfg.chat_id, _pause(arg, sent, store))
+        return {"action": "pause"}
+    if command == "resume":
+        store.set_kv("paused_until", "")
+        _safe(tg.send_message, cfg.chat_id, "Resumed. The next scheduled run will search for jobs.")
+        return {"action": "resume"}
+    if command != "report":
+        _safe(tg.send_message, cfg.chat_id, HELP)
+        return {"action": "help"}
+    from fetch_jobs import send_tracker
+    try:
+        if not send_tracker(store, tg, cfg, only_if_changed=False):
+            tg.send_message(cfg.chat_id, "Nothing recorded yet. Tap a button on a job first, then send /report.")
+    except TelegramError as exc:
+        log.warning("Excel tracker not sent: %s", exc)
+        _safe(tg.send_message, cfg.chat_id, "Could not send the Excel file. Please send /report again.")
+    return {"action": "report"}
+
+
 def handle_update(update: dict, store, tg, cfg: Config, today: str | None = None) -> dict:
-    """Apply one Telegram update. Only callback queries from an authorised user in the configured chat
+    """Apply one Telegram update (a button tap, or a typed command). Only callback queries from an authorised user in the configured chat
     can change anything. Idempotent: repeating a tap changes nothing and creates no new record."""
     cb = update.get("callback_query")
     if not cb:
-        return {"action": "ignored"}
+        return handle_command(update.get("message") or {}, store, tg, cfg)
     cb_id = cb.get("id", "")
     user_id = (cb.get("from") or {}).get("id")
     msg = cb.get("message") or {}
@@ -405,7 +467,7 @@ def application(environ, start_response):
     path, method = environ.get("PATH_INFO", ""), environ.get("REQUEST_METHOD", "")
     if path in ("/", "/healthz"):
         return reply("200 OK")
-    if path != "/telegram" or method != "POST":
+    if path not in ("/telegram", "/api/telegram") or method != "POST":
         return reply("404 Not Found", b"not found")
     try:
         store, tg, cfg = _deps()
@@ -451,6 +513,7 @@ def _cli(argv) -> int:
                 print("ERROR: set TELEGRAM_WEBHOOK_SECRET (16+ chars: letters, digits, _ or -) first")
                 return 2
             tg.set_webhook(argv[1], cfg.webhook_secret)
+            tg.set_commands()
             print("Webhook set.")
         elif cmd == "delete-webhook":
             tg.delete_webhook()

@@ -88,7 +88,7 @@ gcloud run jobs create jobsearch-notify --image "$IMAGE" --region $REGION \
   --set-env-vars TIMEZONE=Asia/Kolkata \
   --set-secrets DATABASE_URL=DATABASE_URL:latest,TELEGRAM_BOT_TOKEN=TELEGRAM_BOT_TOKEN:latest,TELEGRAM_CHAT_ID=TELEGRAM_CHAT_ID:latest,APIFY_TOKEN=APIFY_TOKEN:latest
 ```
-Add other settings from `.env.example` (e.g. `JOB_TITLES`, `PRIMARY_TARGET`, `TELEGRAM_NOTIFY_NO_NEW`) with `--set-env-vars` (comma-separated `KEY=value`), or `--update-env-vars` later. Use `--max-retries 0`: a retry would pay for the search twice, and the next scheduled run already retries anything undelivered.
+Add other settings from `.env.example` (e.g. `JOB_TITLES`, `TELEGRAM_NOTIFY_NO_NEW`) with `--set-env-vars` (comma-separated `KEY=value`), or `--update-env-vars` later. Use `--max-retries 0`: a retry would pay for the search twice, and the next scheduled run already retries anything undelivered.
 
 Try it once by hand **before** scheduling:
 ```bash
@@ -152,4 +152,4 @@ See `GITHUB_ACTIONS.md` (ready-made workflow in `.github/workflows/job-alerts.ym
 
 * If a run crashes after Telegram accepted a message but before the database recorded it, that one job can be sent again after 15 minutes. Everything else is exactly-once.
 * A run killed mid-search (timeout) saves nothing from that search; the next run finds the same jobs again, so nothing is lost.
-* Telegram "Archived" removes the job from the master CSV at your next sync (to `archived_jobs.csv`); it does not change its application status. "Interview" is not a button; set it in the CSV.
+* Telegram "Archived" removes the job from the master CSV at your next sync (to `archived_jobs.csv`); it does not change its application status. "Interview" and "Offer" buttons appear on a job after you tap Applied.
